@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji",
+          "Segoe UI Emoji";
+      }
+
+      .root {
+        position: relative;
+        width: 100%;
+      }
+
+      .img {
+        width: 100%;
+        height: auto;
+        display: block;
+        user-select: none;
+        -webkit-user-drag: none;
+      }
+
+      .layer {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+      }
+
+      .marker {
+        position: absolute;
+        pointer-events: auto;
+      }
+
+      .tag {
+        display: inline-flex;
+        gap: 6px;
+        align-items: center;
+        padding: 0;
+        border: none;
+        background: transparent;
+        box-shadow: none;
+        max-width: 320px;
+        position: relative;
+      }
+
+      .tag.white {
+        color: #d00000;
+      }
+
+      .tag.black {
+        color: #0066ff;
+      }
+
+      .text {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        line-height: 1.1;
+      }
+
+      .edit-btn {
+        font-size: 11px;
+        padding: 0 4px;
+        border-radius: 6px;
+        border: none;
+        background: transparent;
+        cursor: pointer;
+        opacity: 0;
+        transition: opacity 120ms ease;
+        color: rgba(0, 0, 0, 0.45);
+        position: absolute;
+        right: -14px;
+        top: 50%;
+        transform: translateY(-50%);
+      }
+
+      .tag.black .edit-btn {
+        color: rgba(0, 0, 0, 0.45);
+      }
+
+      .marker:hover .edit-btn {
+        opacity: 1;
+      }
+
+      .editor {
+        font: inherit;
+        border-radius: 6px;
+        border: 1px solid rgba(0, 0, 0, 0.25);
+        padding: 1px 4px;
+        outline: none;
+        min-width: 80px;
+      }
+
+      .tag.black .editor {
+        border-color: rgba(0, 0, 0, 0.25);
+        background: rgba(255, 255, 255, 0.9);
+        color: #0066ff;
+      }
+
+      .tag.white .editor {
+        background: rgba(255, 255, 255, 0.9);
+        color: #d00000;
+      }
+
+      .error {
+        padding: 10px 12px;
+        background: rgba(255, 220, 220, 0.8);
+        color: #400;
+        border: 1px solid rgba(200, 0, 0, 0.25);
+        border-radius: 10px;
+        margin: 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root" class="root">
+      <img id="img" class="img" alt="scoresheet" />
+      <div id="layer" class="layer"></div>
+    </div>
+
+    <script>
+      const root = document.getElementById("root");
+      const img = document.getElementById("img");
+      const layer = document.getElementById("layer");
+
+      let args = null;
+      let moves = [];
+      let boxes = [];
+      let editingIndex = null;
+
+      function postToStreamlit(message) {
+        window.parent.postMessage(
+          Object.assign({ isStreamlitMessage: true }, message),
+          "*"
+        );
+      }
+
+      function setFrameHeight() {
+        const h = root.getBoundingClientRect().height;
+        postToStreamlit({ type: "streamlit:setFrameHeight", height: Math.ceil(h) });
+      }
+
+      function clamp(v, lo, hi) {
+        return Math.max(lo, Math.min(hi, v));
+      }
+
+      function clearLayer() {
+        while (layer.firstChild) layer.removeChild(layer.firstChild);
+      }
+
+      function renderError(msg) {
+        clearLayer();
+        const div = document.createElement("div");
+        div.className = "error";
+        div.textContent = msg;
+        layer.appendChild(div);
+        setFrameHeight();
+      }
+
+      function computeAndPlace(marker, bNorm) {
+        const rect = img.getBoundingClientRect();
+        const dispW = rect.width;
+        const dispH = rect.height;
+
+        const x1 = bNorm[0] * dispW;
+        const y1 = bNorm[1] * dispH;
+        const x2 = bNorm[2] * dispW;
+        const y2 = bNorm[3] * dispH;
+
+        const tag = marker.querySelector(".tag");
+        const boxH = Math.max(10, y2 - y1);
+        const fontSize = clamp(Math.round(boxH * 0.45), 10, 16);
+        tag.style.fontSize = fontSize + "px";
+
+        // Anchor: right side (outside ink box) with small offset.
+        const offset = Math.max(4, Math.round(fontSize * 0.6));
+        const tagW = tag.offsetWidth;
+        const tagH = tag.offsetHeight;
+
+        let left = x2 + offset;
+        let top = y1 + (boxH - tagH) / 2;
+
+        // Keep inside image bounds; if overflow, fallback to the left side.
+        if (left + tagW > dispW - 2) {
+          left = x1 - offset - tagW;
+        }
+
+        left = clamp(left, 2, dispW - tagW - 2);
+        top = clamp(top, 2, dispH - tagH - 2);
+
+        marker.style.left = left + "px";
+        marker.style.top = top + "px";
+      }
+
+      function sendMoves() {
+        postToStreamlit({ type: "streamlit:setComponentValue", value: { moves } });
+      }
+
+      function commitEdit(i, inputEl) {
+        const v = (inputEl.value || "").trim();
+        moves[i] = v;
+        editingIndex = null;
+        sendMoves();
+        render();
+      }
+
+      function renderMarker(i, move, bNorm) {
+        const marker = document.createElement("div");
+        marker.className = "marker";
+        marker.dataset.index = String(i);
+
+        const isWhite = (i + 1) % 2 === 1;
+        const tag = document.createElement("div");
+        tag.className = "tag " + (isWhite ? "white" : "black");
+
+        const text = document.createElement("div");
+        text.className = "text";
+
+        if (editingIndex === i) {
+          const input = document.createElement("input");
+          input.className = "editor";
+          input.value = move || "";
+          input.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitEdit(i, input);
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              editingIndex = null;
+              render();
+            }
+          });
+          input.addEventListener("blur", () => commitEdit(i, input));
+          text.appendChild(input);
+          // Focus after mount
+          setTimeout(() => input.focus(), 0);
+        } else {
+          text.textContent = move || "";
+        }
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "edit-btn";
+        btn.textContent = "✎";
+        btn.title = "Edit";
+        btn.addEventListener("click", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          editingIndex = i;
+          render();
+        });
+
+        tag.appendChild(text);
+        tag.appendChild(btn);
+        marker.appendChild(tag);
+        layer.appendChild(marker);
+
+        // Position after it has layout
+        requestAnimationFrame(() => computeAndPlace(marker, bNorm));
+      }
+
+      function render() {
+        if (!args || !args.image) {
+          renderError("No image provided.");
+          return;
+        }
+        img.src = args.image;
+        clearLayer();
+
+        if (!Array.isArray(moves) || !Array.isArray(boxes) || moves.length !== boxes.length) {
+          renderError("Moves/boxes mismatch.");
+          return;
+        }
+
+        for (let i = 0; i < moves.length; i++) {
+          const b = boxes[i];
+          if (!b) continue;
+          if (!Array.isArray(b) || b.length !== 4) continue;
+          renderMarker(i, moves[i], b);
+        }
+
+        // Update height after render
+        setTimeout(setFrameHeight, 0);
+      }
+
+      function updatePositions() {
+        const markers = layer.querySelectorAll(".marker");
+        markers.forEach((m) => {
+          const i = parseInt(m.dataset.index, 10);
+          if (!Number.isFinite(i)) return;
+          const b = boxes[i];
+          if (!b) return;
+          computeAndPlace(m, b);
+        });
+        setFrameHeight();
+      }
+
+      window.addEventListener("resize", () => updatePositions());
+      img.addEventListener("load", () => {
+        // Make layer match actual image size by using the root height after image load.
+        setTimeout(() => {
+          updatePositions();
+          setFrameHeight();
+        }, 0);
+      });
+
+      window.addEventListener("message", (event) => {
+        const data = event.data;
+        if (!data || data.type !== "streamlit:render") return;
+        args = data.args || {};
+        moves = Array.isArray(args.moves) ? args.moves.slice() : [];
+        boxes = Array.isArray(args.boxes) ? args.boxes.slice() : [];
+        // Reset editing if list changes
+        if (editingIndex != null && (!moves[editingIndex] || !boxes[editingIndex])) {
+          editingIndex = null;
+        }
+        render();
+      });
+
+      // Component handshake
+      postToStreamlit({ type: "streamlit:componentReady", apiVersion: 1 });
+      setTimeout(setFrameHeight, 0);
+    </script>
+  </body>
+</html>
